@@ -372,3 +372,8 @@ fo = "fo"
 havin = "havin"
 Ines = "Ines"
 ser = "ser"
+
+[tool.uv]
+constraint-dependencies = [
+    "filelock>=4.2.1", # lockwright: GHSA-69hj-f68j-2879, GHSA-8mx5-7m5m-r77g
+]
