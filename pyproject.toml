@@ -372,3 +372,8 @@ fo = "fo"
 havin = "havin"
 Ines = "Ines"
 ser = "ser"
+
+[tool.uv]
+constraint-dependencies = [
+    "opentelemetry-api>=1.45.2", # lockwright: GHSA-mf5v-w3w3-f6cg, GHSA-xcq7-p3pf-p88h
+]
