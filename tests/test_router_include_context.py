@@ -285,6 +285,51 @@ def test_router_include_context_matches_flattened_include_metadata():
     }
 
 
+@pytest.mark.parametrize("included", [False, True])
+def test_unrelated_paths_skip_api_route_matching(included):
+    app = FastAPI()
+    router = APIRouter() if included else app.router
+
+    @router.get("/items/{item_id:int}/")
+    def read_item(item_id: int):
+        return item_id
+
+    if included:
+        app.include_router(router, prefix="/api")
+    client = TestClient(app, root_path="/proxy")
+    path = "/proxy/api/items/42" if included else "/proxy/items/42"
+
+    # The router prefix matches, but neither slash variant matches the route.
+    with patch.object(APIRoute, "matches", return_value=(Match.NONE, {})) as matches:
+        assert client.get(f"{path}/extra").status_code == 404
+        matches.assert_not_called()
+
+    response = client.get(path)
+    assert response.history[0].status_code == 307
+    assert response.json() == 42
+
+
+@pytest.mark.parametrize("included", [False, True])
+def test_custom_route_matches_outside_declared_path(included):
+    class CaseInsensitiveRoute(APIRoute):
+        def matches(self, scope):
+            return super().matches({**scope, "path": scope["path"].lower()})
+
+    app = FastAPI()
+    router = APIRouter() if included else app.router
+    router.route_class = CaseInsensitiveRoute
+
+    @router.get("/items/")
+    def read_items():
+        return []
+
+    if included:
+        app.include_router(router)
+    response = TestClient(app).get("/ITEMS")
+    assert response.history[0].status_code == 307
+    assert response.json() == []
+
+
 @pytest.mark.parametrize(
     ("router_prefix", "path_prefix"),
     [("/users", ""), ("", "/users")],
@@ -440,19 +485,50 @@ def test_nested_router_added_after_parent_inclusion_is_live():
     child_router = APIRouter()
     app = FastAPI()
     app.include_router(parent_router, prefix="/api")
+    client = TestClient(app)
+    assert client.get("/api/child/items").status_code == 404
+    assert app.openapi()["paths"] == {}
+
     parent_router.include_router(child_router, prefix="/child", tags=["child"])
+    assert client.get("/api/child/items").status_code == 404
+    assert app.openapi()["paths"] == {}
 
     @child_router.get("/items")
     def read_items():
         return ["item"]
 
-    client = TestClient(app)
     response = client.get("/api/child/items")
 
     assert response.status_code == 200
     assert response.json() == ["item"]
     operation = client.get("/openapi.json").json()["paths"]["/api/child/items"]["get"]
     assert operation["tags"] == ["child"]
+
+
+@pytest.mark.parametrize("registration", ["constructor", "extend", "replace"])
+def test_included_router_in_routes_list_tracks_live_additions(registration):
+    child = APIRouter()
+    parent = APIRouter()
+    parent.include_router(child, prefix="/child")
+    if registration == "constructor":
+        app = FastAPI(routes=parent.routes)
+        assert app.openapi()["paths"] == {}
+    elif registration == "extend":
+        app = FastAPI()
+        assert app.openapi()["paths"] == {}
+        app.router.routes.extend(parent.routes)
+    else:
+        app = FastAPI()
+        app.add_api_route("/old", dependency_a)
+        assert "/old" in app.openapi()["paths"]
+        app.router.routes[-1] = parent.routes[0]
+
+    @child.get("/items")
+    def read_items():
+        return ["item"]
+
+    assert TestClient(app).get("/child/items").json() == ["item"]
+    assert set(app.openapi()["paths"]) == {"/child/items"}
 
 
 def test_repeated_deep_inclusions_handle_all_concrete_paths():
@@ -587,6 +663,43 @@ def test_original_api_route_get_route_handler_is_called_after_inclusion():
     assert original_route.calls == 1
 
 
+@pytest.mark.parametrize(
+    ("prefix", "path"), [("", ""), ("/api", "/api"), ("/{version}", "/v1")]
+)
+def test_included_api_routes_build_handlers_on_demand(prefix, path):
+    router = APIRouter()
+
+    @router.get("/items/other")
+    def other():
+        return "other"
+
+    @router.get("/items/{item_id:int}")
+    def read_item(item_id: int):
+        return item_id
+
+    app = FastAPI()
+    app.include_router(router, prefix=prefix)
+    client = TestClient(app)
+    with patch.object(
+        APIRoute,
+        "get_route_handler",
+        autospec=True,
+        side_effect=APIRoute.get_route_handler,
+    ) as build_handler:
+        assert client.get(f"{path}/items/missing").status_code == 404
+        build_handler.assert_not_called()
+        assert client.get(f"{path}/items/42").json() == 42
+        assert client.get(f"{path}/items/7").json() == 7
+        build_handler.assert_called_once_with(router.routes[1])
+
+        assert set(app.openapi()["paths"]) == {
+            f"{prefix}/items/other",
+            f"{prefix}/items/{{item_id}}",
+        }
+        assert client.get(f"{path}/items/other").json() == "other"
+        assert build_handler.call_count == 2
+
+
 def test_original_api_route_matches_is_called_after_inclusion():
     class HeaderRoute(APIRoute):
         calls = 0
@@ -615,6 +728,31 @@ def test_original_api_route_matches_is_called_after_inclusion():
     assert client.get("/api/items").status_code == 404
     assert client.get("/api/items", headers={"x-match": "yes"}).status_code == 200
     assert original_route.calls >= 2
+
+
+def test_nested_included_router_matches_route_once_per_request():
+    calls = []
+
+    class TrackingRoute(APIRoute):
+        def matches(self, scope):
+            calls.append(scope["method"])
+            return super().matches(scope)
+
+    router = APIRouter(route_class=TrackingRoute)
+
+    @router.get("/items/{item_id:int}")
+    def read_item(version: str, item_id: int):
+        return [version, item_id]
+
+    parent = APIRouter()
+    parent.include_router(router)
+    app = FastAPI()
+    app.include_router(parent, prefix="/{version}")
+    client = TestClient(app)
+
+    assert client.get("/v1/items/42").json() == ["v1", 42]
+    assert client.post("/v2/items/7").status_code == 405
+    assert calls == ["GET", "POST"]
 
 
 def test_effective_route_context_is_available_in_scope_during_request():
@@ -799,13 +937,19 @@ def test_later_full_match_wins_over_earlier_included_partial_match():
 
 def test_included_partial_match_returns_405_when_no_later_full_match_exists():
     router = APIRouter()
+    other_router = APIRouter()
 
     @router.get("/items")
     def read_items():  # pragma: no cover
         return []
 
+    @other_router.put("/items")
+    def update_items():  # pragma: no cover
+        return []
+
     app = FastAPI()
     app.include_router(router, prefix="/api")
+    app.include_router(other_router, prefix="/api")
 
     response = TestClient(app).post("/api/items")
 
@@ -1127,10 +1271,15 @@ def test_included_router_candidate_cache_is_thread_safe():
     included_router = cast(_IncludedRouter, app.router.routes[-1])
     barrier = threading.Barrier(thread_count)
     results: list[Sequence[object]] = []
+    contexts = []
 
     def build_candidates() -> None:
         barrier.wait()
         results.append(included_router.effective_candidates())
+        _, _, _, context = included_router._match(
+            {"type": "http", "method": "GET", "path": "/items/0"}
+        )
+        contexts.append(context)
 
     threads = [threading.Thread(target=build_candidates) for _ in range(thread_count)]
     for thread in threads:
@@ -1141,35 +1290,30 @@ def test_included_router_candidate_cache_is_thread_safe():
     assert len(results) == thread_count
     assert all(result is results[0] for result in results)
     assert len(results[0]) == route_count
+    assert len(contexts) == thread_count
+    assert contexts[0] is not None
+    assert all(context is contexts[0] for context in contexts)
     assert TestClient(app).get("/items/0").json() == {"index": 0}
 
 
-def test_included_router_low_priority_cache_rechecks_version_after_lock(monkeypatch):
+@pytest.mark.parametrize("low_priority", [False, True])
+def test_included_router_cache_rechecks_version_after_lock(low_priority):
     router = APIRouter()
     app = FastAPI()
     app.include_router(router)
     included_router = cast(_IncludedRouter, app.router.routes[-1])
-    routes_version = router._get_routes_version()
-    version_checked = threading.Event()
-
-    def get_routes_version() -> int:
-        version_checked.set()
-        return routes_version
-
-    monkeypatch.setattr(router, "_get_routes_version", get_routes_version)
-    result: list[Sequence[object]] = []
-
-    def build_low_priority_routes() -> None:
-        result.append(included_router.effective_low_priority_routes())
-
-    with included_router._effective_routes_lock:
-        thread = threading.Thread(target=build_low_priority_routes)
-        thread.start()
-        assert version_checked.wait(timeout=1)
-        included_router._effective_low_priority_routes_version = routes_version
-    thread.join()
-
-    assert result == [[]]
+    get_routes = (
+        included_router.effective_low_priority_routes
+        if low_priority
+        else included_router.effective_candidates
+    )
+    cached = get_routes()
+    version = router._get_routes_version()
+    # Another thread populated the cache between the first version check and the lock.
+    with patch.object(
+        router, "_get_routes_version", side_effect=[version - 1, version]
+    ):
+        assert get_routes() is cached
 
 
 def test_no_prefix_include_validation_sees_effective_starlette_route_candidates():
