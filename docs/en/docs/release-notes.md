@@ -7,6 +7,24 @@ hide:
 
 ## Latest Changes
 
+## 0.170.4 (2026-12-29)
+
+### Fixes
+
+* 🐛 Fix PEP 695 dependency aliases wrapped in `Annotated`. PR [#17068](https://github.com/fastapi/fastapi/pull/17068) by [@tiangolo](https://github.com/tiangolo).
+
+## 0.170.3 (2026-12-29)
+
+### Fixes
+
+* 🐛 Fix `Annotated` return types for streaming endpoints. PR [#17065](https://github.com/fastapi/fastapi/pull/17065) by [@tiangolo](https://github.com/tiangolo).
+
+## 0.170.2 (2026-12-29)
+
+### Fixes
+
+* 🐛 Fix bare `collections.abc` return annotations for streaming endpoints. PR [#17058](https://github.com/fastapi/fastapi/pull/17058) by [@tiangolo](https://github.com/tiangolo).
+
 ## 0.170.1 (2026-12-28)
 
 ### Fixes

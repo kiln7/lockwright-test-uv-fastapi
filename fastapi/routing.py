@@ -21,6 +21,7 @@ from collections.abc import (
     Collection,
     Coroutine,
     Generator,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -42,6 +43,7 @@ from typing import (
     Protocol,
     TypeVar,
     cast,
+    get_origin,
 )
 
 import anyio
@@ -71,6 +73,7 @@ from fastapi.dependencies.utils import (
     _FASTAPI_SCOPE_KEY,
     _LIFESPAN_DEPENDENCIES_KEY,
     SolvedDependency,
+    _get_annotated_info,
     _get_body_field,
     _get_flat_body_params,
     _should_embed_body_fields,
@@ -1210,25 +1213,29 @@ def _populate_api_route_state(
     )
     if isinstance(response_model, DefaultPlaceholder):
         return_annotation = get_typed_return_annotation(endpoint)
+        response_model = return_annotation
         if lenient_issubclass(return_annotation, Response):
             response_model = None
-        else:
-            stream_item = get_stream_item_type(return_annotation)
-            if stream_item is not None and is_generator:
-                # Extract item type for JSONL or SSE streaming for
-                # generator endpoints when response_class is
-                # DefaultPlaceholder (JSONL) or EventSourceResponse (SSE).
-                # ServerSentEvent is excluded: it's a transport
-                # wrapper, not a data model, so it shouldn't feed
-                # into validation or OpenAPI schema generation.
-                if (
-                    isinstance(response_class, DefaultPlaceholder)
-                    or lenient_issubclass(response_class, EventSourceResponse)
-                ) and not lenient_issubclass(stream_item, ServerSentEvent):
-                    route.stream_item_type = stream_item
+        elif is_generator:
+            stream_annotation, _ = _get_annotated_info(return_annotation)
+            stream_item = get_stream_item_type(stream_annotation)
+            if stream_item is not None:
                 response_model = None
-            else:
-                response_model = return_annotation
+                # Keep jsonable_encoder for bare collections.abc.Iterable and
+                # Generator, including untyped Annotated variants of both.
+                # Pydantic's Any serializer would change their output.
+                use_jsonable_encoder = stream_annotation in (Iterable, Generator) or (
+                    stream_item is Any
+                    and get_origin(return_annotation) is Annotated
+                    and get_origin(stream_annotation) in (Iterable, Generator)
+                )
+                # ServerSentEvent wraps the data and has its own serialization.
+                if (
+                    (route.is_json_stream or route.is_sse_stream)
+                    and not use_jsonable_encoder
+                    and not lenient_issubclass(stream_item, ServerSentEvent)
+                ):
+                    route.stream_item_type = stream_item
     route.response_model = response_model
     if route.response_model:
         assert is_body_allowed_for_status_code(status_code), (

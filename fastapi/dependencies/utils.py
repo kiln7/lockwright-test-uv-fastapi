@@ -105,6 +105,7 @@ from starlette.datastructures import (
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import Response
 from starlette.websockets import WebSocket
+from typing_inspection.introspection import AnnotationSource, inspect_annotation
 from typing_inspection.typing_objects import is_typealiastype
 
 _FASTAPI_SCOPE_KEY = "fastapi"
@@ -151,15 +152,38 @@ def ensure_multipart_is_installed() -> None:
             raise RuntimeError(multipart_not_installed_error) from None
 
 
+def _get_fastapi_marker(metadata: list[Any]) -> FieldInfo | params.Depends | None:
+    for item in reversed(metadata):
+        if isinstance(item, (params.Param, params.Body, params.Depends)):
+            return item
+    return None
+
+
 def _get_annotated_info(
     annotation: Any,
 ) -> tuple[Any, FieldInfo | params.Depends | None]:
     if get_origin(annotation) is Annotated:
         annotation, *metadata = get_args(annotation)
-        for item in reversed(metadata):
-            if isinstance(item, (params.Param, params.Body, params.Depends)):
-                return annotation, item
+        return annotation, _get_fastapi_marker(metadata)
     return annotation, None
+
+
+def _get_param_info(
+    annotation: Any,
+) -> tuple[Any, FieldInfo | params.Depends | None]:
+    annotation, marker = _get_annotated_info(annotation)
+    if marker is None and is_typealiastype(annotation):
+        # Annotated doesn't flatten metadata across a type alias. Look for a
+        # dependency inside it, but keep other aliases intact for Pydantic.
+        alias = inspect_annotation(
+            annotation,
+            annotation_source=AnnotationSource.FUNCTION,
+            unpack_type_aliases="lenient",
+        )
+        inner_marker = _get_fastapi_marker(alias.metadata)
+        if isinstance(inner_marker, params.Depends):
+            return alias.type, inner_marker
+    return annotation, marker
 
 
 def _resolve_depends(depends: params.Depends, annotation: Any) -> params.Depends:
@@ -172,8 +196,7 @@ def get_parameterless_sub_dependant(
     *, depends: params.Dependency, path: str
 ) -> Dependant:
     if not isinstance(depends, params.Depends):
-        annotation = depends.__value__ if is_typealiastype(depends) else depends
-        type_annotation, marker = _get_annotated_info(annotation)
+        type_annotation, marker = _get_param_info(depends)
         if not isinstance(marker, params.Depends):
             raise TypeError(
                 "Items in `dependencies` must be Depends() or Annotated types with Depends()."
@@ -316,24 +339,22 @@ def get_typed_return_annotation(call: Callable[..., Any]) -> Any:
     return get_typed_annotation(annotation, globalns)
 
 
-_STREAM_ORIGINS = {
+_STREAM_ORIGINS = (
     AsyncIterable,
     AsyncIterator,
     AsyncGenerator,
     Iterable,
     Iterator,
     Generator,
-}
+)
 
 
 def get_stream_item_type(annotation: Any) -> Any | None:
-    origin = get_origin(annotation)
-    if origin is not None and origin in _STREAM_ORIGINS:
-        type_args = get_args(annotation)
-        if type_args:
-            return type_args[0]
-        return Any
-    return None
+    origin = get_origin(annotation) or annotation
+    if origin not in _STREAM_ORIGINS:
+        return None
+    type_args = get_args(annotation)
+    return type_args[0] if type_args else Any
 
 
 # With `from __future__ import annotations`, inspecting the same parameter
@@ -525,7 +546,7 @@ def analyze_param(
         annotation = annotation.__value__
     if annotation is not inspect.Signature.empty:
         use_annotation = annotation
-    type_annotation, fastapi_annotation = _get_annotated_info(use_annotation)
+    type_annotation, fastapi_annotation = _get_param_info(use_annotation)
     # Set default for Annotated FieldInfo
     if isinstance(fastapi_annotation, FieldInfo):
         # Copy `field_info` because we mutate `field_info.default` below.
