@@ -372,3 +372,8 @@ fo = "fo"
 havin = "havin"
 Ines = "Ines"
 ser = "ser"
+
+[tool.uv]
+constraint-dependencies = [
+    "fastmcp>=3.4.10", # lockwright: GHSA-7xgj-8392-5q4r
+]
